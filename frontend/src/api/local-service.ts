@@ -2,6 +2,20 @@ import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows, enqueueOffline, allRowsSync } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult, PatrolProgress } from '@/data/types'
 import { domainFor } from '@/domain'
+import type { ShiftDayRange, ShiftDaySources } from '@/domain/shift-day'
+import { collectShiftDaySources, countShiftDaySources, shiftDayRange } from '@/domain/shift-day'
+import {
+  REPORT_VERSIONS_FIELD,
+  currentVersionRecord,
+  diffReadingValues,
+  findReportByShiftDay,
+  isSourceHandedOver,
+  nextVersionLabel,
+  parseVersionRecords,
+  reportRangeOf,
+} from '@/domain/report'
+import type { ReportVersionRecord } from '@/domain/report'
+import { writeBackReviewForReport } from '@/domain/review'
 
 // 会写进数据的「往回走」动作
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -358,13 +372,51 @@ export async function triggerAlertFromReading(moduleKey: 'temp' | 'vibration', r
   return result
 }
 
-/** 7. reading → report: 读数汇总到日报 */
-export async function aggregateReadingsToReport(dateStr: string): Promise<ActionResult> {
-  const readings = await listRows('reading')
-  const dayReadings = readings.filter(r => String(r['抄表时间'] ?? '').startsWith(dateStr))
-  if (dayReadings.length === 0) return { ok: false, message: '当日无读数记录' }
+/** 7. reading → report: 读数汇总到日报（签发与明细共用班日取数约定） */
+export async function aggregateReadingsToReport(dateStr: string, range?: ShiftDayRange): Promise<ActionResult> {
+  // 同一班日已有日报时沿用其签发号与有效范围，不另起新编号
+  const existing = await findReportByShiftDay(dateStr)
+  const effectiveRange = range ?? (existing ? reportRangeOf(existing) : shiftDayRange(dateStr))
+  const collected = await collectShiftDaySources(effectiveRange)
+  if (collected.readings.length === 0) return { ok: false, message: '当日无读数记录' }
 
-  const abnormalCount = dayReadings.filter(r => r.abnormal).length
+  // 断网补正落在签发期间的，随本次出具落到读数行上，旧版本快照仍保留原值
+  const { rows: readings } = await applyReadingSupplements(collected.readings)
+  const sources: ShiftDaySources = { ...collected, readings }
+  const counts = countShiftDaySources(sources)
+  const abnormalCount = counts.abnormalReadings
+  const issuedAt = new Date().toISOString()
+
+  if (existing) {
+    // 重新出具：沿用已有日报编号，更正规迹指出哪一项由几改到几
+    const previous = currentVersionRecord(existing)
+    const corrections = diffReadingValues(previous?.sources.readings ?? [], sources.readings)
+    const version = nextVersionLabel(String(existing['生效版本'] ?? previous?.version ?? ''))
+    const record: ReportVersionRecord = { version, issuedAt, range: effectiveRange, counts, sources, corrections }
+    const changeNote = corrections.length
+      ? `；更正：${corrections.map((c) => `${c.item}由${c.from}改到${c.to}`).join('，')}`
+      : ''
+    const updated: EntryRow = {
+      ...existing,
+      ['异常项数']: String(abnormalCount),
+      ['处理状态']: abnormalCount > 0 ? '待处理' : '正常',
+      ['生效版本']: version,
+      ['附注']: `班日${dateStr}共${counts.readings}条读数，异常${abnormalCount}条（${version}重新出具）${changeNote}`,
+      [REPORT_VERSIONS_FIELD]: JSON.stringify([...parseVersionRecords(existing), record]),
+    }
+    const reports = await listRows('report')
+    await saveRows('report', reports.map((row) => (Number(row.id) === Number(existing.id) ? updated : row)))
+    await writeBackReviewForReport({
+      reportNo: String(existing['登记编号'] ?? ''),
+      shiftDay: dateStr,
+      version,
+      counts,
+      corrections,
+      dispatcher: String(existing['负责人'] ?? ''),
+    })
+    return { ok: true, message: `巡检日报已按原签发号${String(existing['登记编号'] ?? '')}重新出具（${version}）` }
+  }
+
   const result = await createEntry('report', {
     ['日报日期']: dateStr,
     ['巡检区域']: '全厂区',
@@ -373,9 +425,80 @@ export async function aggregateReadingsToReport(dateStr: string): Promise<Action
     ['登记编号']: `REPO-${Date.now()}`,
     ['负责人']: '系统汇总',
     ['生效版本']: 'v1.0',
-    ['附注']: `当日${dayReadings.length}条读数，异常${abnormalCount}条`,
+    ['附注']: `当日${counts.readings}条读数，异常${abnormalCount}条`,
   })
+  if (result.ok) {
+    const reports = await listRows('report')
+    const created = reports[reports.length - 1]
+    if (created) {
+      const record: ReportVersionRecord = { version: 'v1.0', issuedAt, range: effectiveRange, counts, sources, corrections: [] }
+      await saveRows(
+        'report',
+        reports.map((row) =>
+          Number(row.id) === Number(created.id) ? { ...row, [REPORT_VERSIONS_FIELD]: JSON.stringify([record]) } : row,
+        ),
+      )
+      await writeBackReviewForReport({
+        reportNo: String(created['登记编号'] ?? ''),
+        shiftDay: dateStr,
+        version: 'v1.0',
+        counts,
+        corrections: [],
+        dispatcher: '系统汇总',
+      })
+    }
+  }
   return result
+}
+
+/** 读数更正：已交班的读数不覆盖原值，登记为补正，随下一次出具生效 */
+export async function correctReading(readingId: number, newValue: string, operator = ''): Promise<ActionResult> {
+  const readings = await listRows('reading')
+  const index = readings.findIndex((row) => Number(row.id) === readingId)
+  if (index < 0) return { ok: false, message: '读数记录不存在' }
+  const value = newValue.trim()
+  if (!value) return { ok: false, message: '更正后的读数不能为空' }
+
+  if (await isSourceHandedOver('readings', readingId)) {
+    // 已交班：原读数不动，补正挂在行上，归属下一次出具的版本
+    const next = [...readings]
+    next[index] = {
+      ...readings[index],
+      ['补正读数']: value,
+      ['补正时间']: new Date().toISOString(),
+      ['补正人']: operator,
+    }
+    await saveRows('reading', next)
+    await enqueueOffline({ action: 'update', moduleKey: 'reading', payload: { rowId: readingId, ['补正读数']: value } })
+    return { ok: true, message: '该读数已交班，更正已登记为补正，重新出具日报后生效' }
+  }
+
+  const next = [...readings]
+  next[index] = { ...readings[index], ['当前读数']: value }
+  await saveRows('reading', next)
+  await enqueueOffline({ action: 'update', moduleKey: 'reading', payload: { rowId: readingId, ['当前读数']: value } })
+  return { ok: true, message: '读数已更正' }
+}
+
+/** 把本次签发范围内待生效的读数补正落到行上；范围外的补正保持待生效 */
+async function applyReadingSupplements(delivered: EntryRow[]): Promise<{ rows: EntryRow[]; applied: number }> {
+  const pending = delivered.filter((row) => String(row['补正读数'] ?? '').trim() !== '')
+  if (!pending.length) return { rows: delivered, applied: 0 }
+  const pendingById = new Map(pending.map((row) => [Number(row.id), row]))
+  const settle = (row: EntryRow): EntryRow => {
+    const supplement = pendingById.get(Number(row.id))
+    if (!supplement) return row
+    return {
+      ...row,
+      ['当前读数']: String(supplement['补正读数']),
+      ['补正读数']: '',
+      ['补正时间']: '',
+      ['补正人']: '',
+    }
+  }
+  const all = await listRows('reading')
+  await saveRows('reading', all.map(settle))
+  return { rows: delivered.map(settle), applied: pending.length }
 }
 
 /** 8. spare → equipment: 备件关联设备 */
